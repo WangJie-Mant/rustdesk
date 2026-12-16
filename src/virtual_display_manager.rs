@@ -842,7 +842,18 @@ pub mod amyuni_idd {
         if get_monitor_count() == VIRTUAL_DISPLAY_MAX_COUNT {
             bail!("There are already {VIRTUAL_DISPLAY_MAX_COUNT} monitors plugged in.");
         }
+        let detached = windows::detached_amyuni_monitors();
         plug_in_monitor_(true, is_async, Some(PRIVACY_MONITOR_TIMEOUT))?;
+        if !cancelled() && get_monitor_count() == 0 {
+            if let Err(error) = windows::attach_privacy_monitor(&detached) {
+                hbb_common::throttled_log!(
+                    DIAGNOSTIC_LOG_INTERVAL,
+                    warn,
+                    "Privacy display activation failed: {}",
+                    error
+                );
+            }
+        }
         // Complete observation even if cancelled, so a retry can reuse the result.
         if let Err(error) = finish_privacy_initialization() {
             let cleanup = cleanup_prepared_monitor();
@@ -1064,6 +1075,103 @@ mod windows {
         } else {
             &device_name[..name.len()] == name && device_name.as_bytes()[name.len() as usize] == 0
         }
+    }
+
+    // A connected monitor can be excluded from Windows' saved desktop layout.
+    // Ignore empty adapter slots and outputs already present before the plug request.
+    pub(super) fn detached_amyuni_monitors() -> Vec<[u16; 32]> {
+        let mut names = Vec::new();
+        let prefix: Vec<_> = super::AMYUNI_IDD_DEVICE_STRING.encode_utf16().collect();
+        for index in 0.. {
+            let mut adapter: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+            adapter.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as _;
+            if unsafe { EnumDisplayDevicesW(null_mut(), index, &mut adapter, 0) } == FALSE {
+                break;
+            }
+            if adapter.StateFlags & (DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_MIRRORING_DRIVER) != 0
+                || !adapter.DeviceString.starts_with(&prefix)
+            {
+                continue;
+            }
+            let mut monitor: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+            monitor.cb = adapter.cb;
+            if unsafe { EnumDisplayDevicesW(adapter.DeviceName.as_ptr(), 0, &mut monitor, 0) }
+                != FALSE
+            {
+                names.push(adapter.DeviceName);
+            }
+        }
+        names
+    }
+
+    fn privacy_attach_mode(mut mode: DEVMODEW, right: i32) -> Option<DEVMODEW> {
+        use winapi::um::wingdi::{DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION};
+
+        if mode.dmPelsWidth == 0 || mode.dmPelsHeight == 0 || right <= 0 {
+            return None;
+        }
+        mode.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+        let position = unsafe { &mut mode.u1.s2_mut().dmPosition };
+        position.x = right;
+        position.y = 0;
+        Some(mode)
+    }
+
+    pub(super) fn attach_privacy_monitor(previous: &[[u16; 32]]) -> super::ResultType<()> {
+        use winapi::um::winuser::{
+            ChangeDisplaySettingsExW, GetSystemMetrics, CDS_UPDATEREGISTRY, DISP_CHANGE_SUCCESSFUL,
+            SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        };
+
+        // Amyuni can expose the same detached monitor on all four display sources.
+        let Some(name) = detached_amyuni_monitors()
+            .into_iter()
+            .find(|name| !previous.contains(name))
+        else {
+            super::bail!("No new detached Amyuni monitor found");
+        };
+        let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
+        mode.dmSize = std::mem::size_of::<DEVMODEW>() as _;
+        // Detached outputs have no current settings. Use the first advertised mode.
+        if unsafe { EnumDisplaySettingsExW(name.as_ptr(), 0, &mut mode, 0) } == FALSE {
+            super::bail!("Cannot enumerate Amyuni display modes");
+        }
+        let right =
+            unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        let Some(mut mode) = privacy_attach_mode(mode, right) else {
+            super::bail!("Invalid Amyuni mode or desktop bounds");
+        };
+        let result = unsafe {
+            ChangeDisplaySettingsExW(
+                name.as_ptr(),
+                &mut mode,
+                null_mut(),
+                CDS_UPDATEREGISTRY,
+                null_mut(),
+            )
+        };
+        if result != DISP_CHANGE_SUCCESSFUL {
+            super::bail!(
+                "Cannot attach Amyuni monitor, display change code {}",
+                result
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn privacy_attach_extends_the_desktop_with_a_supported_mode() {
+        use winapi::um::wingdi::{DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION};
+
+        let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
+        mode.dmPelsWidth = 1920;
+        mode.dmPelsHeight = 1080;
+        let mode = privacy_attach_mode(mode, 2560).unwrap();
+        assert_eq!(mode.dmFields, DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT);
+        assert_eq!((mode.dmPelsWidth, mode.dmPelsHeight), (1920, 1080));
+        let position = unsafe { mode.u1.s2().dmPosition };
+        assert_eq!((position.x, position.y), (2560, 0));
     }
 
     pub(super) fn get_device_names(device_string: Option<&str>) -> Vec<String> {
